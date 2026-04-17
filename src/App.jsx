@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocalStorage } from "./hooks/useLocalStorage";
+import { isSupabaseConfigured, supabase } from "./lib/supabase";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -336,23 +338,377 @@ function calcWorkHours(s) {
   let t = 0; s.forEach(b => { if (b.work && b.time && b.end) t += parseTime(b.end) - parseTime(b.time); }); return t;
 }
 
+function getTodayIndex() {
+  const day = new Date().getDay();
+  return day === 0 ? 6 : day - 1;
+}
+
+function slugify(value) {
+  return String(value).toLowerCase().replace(/[^a-z0-9]+/g, "-");
+}
+
+function buildSnapshot({
+  day,
+  showHrs,
+  weekA,
+  recWeek,
+  waterByDay,
+  checkedByDay,
+  customByDay,
+  top3ByDay,
+  updatedAt,
+}) {
+  return {
+    day,
+    showHrs,
+    weekA,
+    recWeek,
+    waterByDay,
+    checkedByDay,
+    customByDay,
+    top3ByDay,
+    updatedAt,
+  };
+}
+
 export default function App() {
-  const [day, setDay] = useState(0);
+  const [day, setDay] = useLocalStorage("ceo-day", getTodayIndex());
   const [expanded, setExpanded] = useState(null);
-  const [water, setWater] = useState(0);
-  const [checked, setChecked] = useState({});
-  const [showHrs, setShowHrs] = useState(false);
-  const [weekA, setWeekA] = useState(true);
-  const [recWeek, setRecWeek] = useState(false);
+  const [showHrs, setShowHrs] = useLocalStorage("ceo-show-hours", false);
+  const [weekA, setWeekA] = useLocalStorage("ceo-week-a", true);
+  const [recWeek, setRecWeek] = useLocalStorage("ceo-recovery-week", false);
+  const [waterByDay, setWaterByDay] = useLocalStorage("ceo-water-by-day-v2", {});
+  const [checkedByDay, setCheckedByDay] = useLocalStorage("ceo-checked-by-day-v2", {});
+  const [customByDay, setCustomByDay] = useLocalStorage("ceo-custom-by-day-v2", {});
+  const [top3ByDay, setTop3ByDay] = useLocalStorage("ceo-top3-by-day-v2", {});
+  const [syncUpdatedAt, setSyncUpdatedAt] = useLocalStorage("ceo-sync-updated-at-v1", 0);
+  const [newTask, setNewTask] = useState({ label: "", time: "", category: "work" });
+  const [undo, setUndo] = useState(null);
+  const [session, setSession] = useState(null);
+  const [email, setEmail] = useState("");
+  const [authMessage, setAuthMessage] = useState("");
+  const [syncStatus, setSyncStatus] = useState(isSupabaseConfigured ? "local" : "local-only");
+  const suppressSyncRef = useRef(false);
+  const syncTimerRef = useRef(null);
+  const lastSyncedRef = useRef(syncUpdatedAt);
+  const importInputRef = useRef(null);
 
   const SCH = recWeek ? RECOVERY : NORMAL;
+  const dayKey = `${recWeek ? "rec" : "norm"}-${day}`;
   const wkTotal = SCH.reduce((s, d) => s + calcWorkHours(d), 0);
-  const sched = SCH[day];
-  const dH = calcWorkHours(sched);
-  const done = Object.values(checked).filter(Boolean).length;
+  const baseSched = SCH[day].map((b, i) => ({
+    ...b,
+    id: `base-${dayKey}-${i}-${slugify(b.label)}`,
+    isCustom: false,
+  }));
+  const customSched = customByDay[dayKey] || [];
+  const sched = [...customSched, ...baseSched];
+  const checked = checkedByDay[dayKey] || {};
+  const water = waterByDay[dayKey] || 0;
+  const pinnedTop3 = top3ByDay[dayKey] || [];
+  const dH = calcWorkHours(baseSched);
+  const done = sched.reduce((count, task) => (checked[task.id] ? count + 1 : count), 0);
   const pct = sched.length > 0 ? Math.round((done / sched.length) * 100) : 0;
-  const sw = (i) => { setDay(i); setChecked({}); setExpanded(null); setWater(0); };
+  const sw = (i) => { setDay(i); setExpanded(null); };
   const mono = "'JetBrains Mono', monospace";
+
+  const applySnapshot = useCallback((snapshot) => {
+    suppressSyncRef.current = true;
+    setDay(Number.isInteger(snapshot.day) ? snapshot.day : getTodayIndex());
+    setShowHrs(Boolean(snapshot.showHrs));
+    setWeekA(Boolean(snapshot.weekA));
+    setRecWeek(Boolean(snapshot.recWeek));
+    setWaterByDay(snapshot.waterByDay || {});
+    setCheckedByDay(snapshot.checkedByDay || {});
+    setCustomByDay(snapshot.customByDay || {});
+    setTop3ByDay(snapshot.top3ByDay || {});
+    const remoteUpdated = Number(snapshot.updatedAt || Date.now());
+    setSyncUpdatedAt(remoteUpdated);
+    lastSyncedRef.current = remoteUpdated;
+  }, [setCheckedByDay, setCustomByDay, setDay, setRecWeek, setShowHrs, setSyncUpdatedAt, setTop3ByDay, setWaterByDay, setWeekA]);
+
+  useEffect(() => {
+    if (undo == null) return undefined;
+    const timer = setTimeout(() => setUndo(null), 5000);
+    return () => clearTimeout(timer);
+  }, [undo]);
+
+  useEffect(() => {
+    lastSyncedRef.current = Number(syncUpdatedAt || 0);
+  }, [syncUpdatedAt]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return undefined;
+    let isMounted = true;
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!isMounted) return;
+      if (error) {
+        setAuthMessage(error.message);
+        setSyncStatus("error");
+        return;
+      }
+      setSession(data.session ?? null);
+      setSyncStatus(data.session ? "connected" : "local");
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession ?? null);
+      setSyncStatus(nextSession ? "connected" : "local");
+    });
+
+    return () => {
+      isMounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!session || !isSupabaseConfigured || !supabase) return undefined;
+    let cancelled = false;
+    const userId = session.user.id;
+
+    async function loadRemoteState() {
+      const { data, error } = await supabase
+        .from("planner_states")
+        .select("state")
+        .eq("user_id", userId)
+        .maybeSingle();
+
+      if (cancelled) return;
+      if (error) {
+        setSyncStatus("error");
+        setAuthMessage(error.message);
+        return;
+      }
+
+      const remoteState = data?.state;
+      if (remoteState && Number(remoteState.updatedAt || 0) > lastSyncedRef.current) {
+        applySnapshot(remoteState);
+      }
+      setSyncStatus("connected");
+    }
+
+    loadRemoteState();
+
+    const channel = supabase
+      .channel(`planner-state-${userId}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "planner_states", filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const remoteState = payload.new?.state;
+          if (!remoteState) return;
+          if (Number(remoteState.updatedAt || 0) > lastSyncedRef.current) {
+            applySnapshot(remoteState);
+            setSyncStatus("connected");
+          }
+        },
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, [applySnapshot, session]);
+
+  useEffect(() => {
+    if (suppressSyncRef.current) {
+      suppressSyncRef.current = false;
+      return;
+    }
+    setSyncUpdatedAt(Date.now());
+  }, [checkedByDay, customByDay, day, recWeek, setSyncUpdatedAt, showHrs, top3ByDay, waterByDay, weekA]);
+
+  useEffect(() => {
+    if (!session || !isSupabaseConfigured || !supabase) return undefined;
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+
+    syncTimerRef.current = setTimeout(async () => {
+      setSyncStatus("syncing");
+      const snapshot = buildSnapshot({
+        day,
+        showHrs,
+        weekA,
+        recWeek,
+        waterByDay,
+        checkedByDay,
+        customByDay,
+        top3ByDay,
+        updatedAt: syncUpdatedAt,
+      });
+      const { error } = await supabase
+        .from("planner_states")
+        .upsert(
+          {
+            user_id: session.user.id,
+            state: snapshot,
+            updated_at: new Date(Number(syncUpdatedAt || Date.now())).toISOString(),
+          },
+          { onConflict: "user_id" },
+        );
+
+      if (error) {
+        setSyncStatus("error");
+        setAuthMessage(error.message);
+        return;
+      }
+      setSyncStatus("connected");
+    }, 700);
+
+    return () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    };
+  }, [checkedByDay, customByDay, day, recWeek, session, showHrs, syncUpdatedAt, top3ByDay, waterByDay, weekA]);
+
+  const top3Tasks = pinnedTop3.map((taskId) => sched.find((task) => task.id === taskId)).filter(Boolean);
+
+  const setWater = (value) => {
+    setWaterByDay((previous) => ({ ...previous, [dayKey]: value }));
+  };
+
+  const toggleChecked = (taskId) => {
+    setCheckedByDay((previous) => {
+      const dayChecked = previous[dayKey] || {};
+      return {
+        ...previous,
+        [dayKey]: {
+          ...dayChecked,
+          [taskId]: !dayChecked[taskId],
+        },
+      };
+    });
+  };
+
+  const toggleTop3 = (taskId) => {
+    setTop3ByDay((previous) => {
+      const existing = previous[dayKey] || [];
+      if (existing.includes(taskId)) {
+        return { ...previous, [dayKey]: existing.filter((id) => id !== taskId) };
+      }
+      if (existing.length >= 3) return previous;
+      return { ...previous, [dayKey]: [...existing, taskId] };
+    });
+  };
+
+  const addCustomTask = (event) => {
+    event.preventDefault();
+    const label = newTask.label.trim();
+    if (!label) return;
+    const task = {
+      id: `custom-${Date.now()}`,
+      time: newTask.time.trim() || "Anytime",
+      end: "",
+      label,
+      desc: "Custom task added by you.",
+      icon: "📝",
+      category: newTask.category,
+      isCustom: true,
+    };
+    setCustomByDay((previous) => ({
+      ...previous,
+      [dayKey]: [task, ...(previous[dayKey] || [])],
+    }));
+    setNewTask((previous) => ({ ...previous, label: "", time: "" }));
+  };
+
+  const removeCustomTask = (task) => {
+    const idx = customSched.findIndex((x) => x.id === task.id);
+    const wasChecked = Boolean(checked[task.id]);
+    setCustomByDay((previous) => ({
+      ...previous,
+      [dayKey]: (previous[dayKey] || []).filter((x) => x.id !== task.id),
+    }));
+    setCheckedByDay((previous) => {
+      const copy = { ...(previous[dayKey] || {}) };
+      delete copy[task.id];
+      return { ...previous, [dayKey]: copy };
+    });
+    setTop3ByDay((previous) => ({
+      ...previous,
+      [dayKey]: (previous[dayKey] || []).filter((id) => id !== task.id),
+    }));
+    setUndo({ task, index: idx, wasChecked });
+  };
+
+  const restoreDeletedTask = () => {
+    if (!undo) return;
+    setCustomByDay((previous) => {
+      const list = [...(previous[dayKey] || [])];
+      list.splice(Math.max(undo.index, 0), 0, undo.task);
+      return { ...previous, [dayKey]: list };
+    });
+    if (undo.wasChecked) {
+      setCheckedByDay((previous) => ({
+        ...previous,
+        [dayKey]: { ...(previous[dayKey] || {}), [undo.task.id]: true },
+      }));
+    }
+    setUndo(null);
+  };
+
+  const sendMagicLink = async (event) => {
+    event.preventDefault();
+    if (!isSupabaseConfigured || !supabase) return;
+    const cleanEmail = email.trim();
+    if (!cleanEmail) return;
+    setAuthMessage("");
+    const { error } = await supabase.auth.signInWithOtp({
+      email: cleanEmail,
+      options: { emailRedirectTo: window.location.origin },
+    });
+    if (error) {
+      setAuthMessage(error.message);
+      return;
+    }
+    setAuthMessage("Magic link sent. Open it from this device to connect sync.");
+  };
+
+  const signOut = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setSession(null);
+    setSyncStatus("local");
+  };
+
+  const exportBackup = () => {
+    const snapshot = buildSnapshot({
+      day,
+      showHrs,
+      weekA,
+      recWeek,
+      waterByDay,
+      checkedByDay,
+      customByDay,
+      top3ByDay,
+      updatedAt: Date.now(),
+    });
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ceo-planner-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importBackup = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const parsed = JSON.parse(raw);
+      applySnapshot(parsed);
+      setAuthMessage("Backup imported.");
+    } catch {
+      setAuthMessage("Could not import backup file.");
+    } finally {
+      event.target.value = "";
+    }
+  };
 
   return (
     <div style={{ fontFamily: "'Crimson Pro','Georgia',serif", minHeight: "100vh", background: recWeek ? "linear-gradient(175deg,#142020 0%,#1d2a28 40%,#17221f 100%)" : "linear-gradient(175deg,#1a1814 0%,#2a2520 40%,#1e1b17 100%)", color: "#E8E0D4", padding: "24px 16px", maxWidth: 720, margin: "0 auto" }}>
@@ -362,6 +718,51 @@ export default function App() {
         <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 4, color: recWeek ? "#4A9A8A" : "#8B7355", textTransform: "uppercase", marginBottom: 6 }}>6Phene · Protector Program</div>
         <h1 style={{ fontSize: 28, fontWeight: 300, margin: 0, letterSpacing: 1, color: "#E8D5B7" }}>{recWeek ? "Recovery Week" : "Weekly Schedule"}</h1>
         <div style={{ fontSize: 11, color: "#7A7060", marginTop: 4, fontFamily: mono }}>5 AM → 9:30 PM · 6 weeks on / 1 week off</div>
+      </div>
+
+      <div style={{ background: "rgba(79,107,138,0.12)", borderRadius: 10, padding: 12, marginBottom: 14, border: "1px solid rgba(79,107,138,0.2)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+          <span style={{ fontFamily: mono, fontSize: 9, color: "#4F6B8A", letterSpacing: 2, textTransform: "uppercase" }}>Cloud Sync</span>
+          <span style={{ fontFamily: mono, fontSize: 9, color: syncStatus === "error" ? "#E8B0A5" : "#9DC4D6" }}>
+            {syncStatus === "connected" ? "Connected" : syncStatus === "syncing" ? "Syncing..." : syncStatus === "error" ? "Sync error" : "Local only"}
+          </span>
+        </div>
+        {!isSupabaseConfigured && (
+          <div style={{ fontSize: 11, color: "#A89A88", lineHeight: 1.6 }}>
+            Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in your environment to enable cross-device sync.
+          </div>
+        )}
+        {isSupabaseConfigured && !session && (
+          <form onSubmit={sendMagicLink} style={{ display: "flex", gap: 8 }}>
+            <input
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@email.com"
+              style={{ flex: 1, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(79,107,138,0.35)", borderRadius: 8, padding: "8px 10px", color: "#E8E0D4", fontFamily: mono, fontSize: 11 }}
+            />
+            <button type="submit" style={{ background: "#4F6B8A", color: "#DCEAF2", border: "none", borderRadius: 8, padding: "8px 12px", fontFamily: mono, fontSize: 10, fontWeight: 600, cursor: "pointer" }}>
+              Email Link
+            </button>
+          </form>
+        )}
+        {isSupabaseConfigured && session && (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span style={{ fontSize: 11, color: "#A8C4D3" }}>{session.user.email || "Signed in"}</span>
+            <button onClick={signOut} style={{ background: "rgba(79,107,138,0.25)", color: "#DCEAF2", border: "1px solid rgba(79,107,138,0.4)", borderRadius: 6, padding: "4px 8px", fontFamily: mono, fontSize: 10, cursor: "pointer" }}>
+              Sign out
+            </button>
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <button onClick={exportBackup} style={{ background: "rgba(79,107,138,0.18)", color: "#DCEAF2", border: "1px solid rgba(79,107,138,0.35)", borderRadius: 6, padding: "5px 8px", fontFamily: mono, fontSize: 10, cursor: "pointer" }}>
+            Export Backup
+          </button>
+          <button onClick={() => importInputRef.current?.click()} style={{ background: "rgba(79,107,138,0.18)", color: "#DCEAF2", border: "1px solid rgba(79,107,138,0.35)", borderRadius: 6, padding: "5px 8px", fontFamily: mono, fontSize: 10, cursor: "pointer" }}>
+            Import Backup
+          </button>
+          <input ref={importInputRef} type="file" accept="application/json" onChange={importBackup} style={{ display: "none" }} />
+        </div>
+        {authMessage && <div style={{ marginTop: 8, fontSize: 10, color: "#A8C4D3", lineHeight: 1.5 }}>{authMessage}</div>}
       </div>
 
       {/* Recovery toggle */}
@@ -406,6 +807,60 @@ export default function App() {
         })}
       </div>
 
+      <div style={{ background: "rgba(58,143,156,0.1)", borderRadius: 10, padding: 12, marginBottom: 12, border: "1px solid rgba(58,143,156,0.3)" }}>
+        <div style={{ fontFamily: mono, fontSize: 9, color: "#3A8F9C", letterSpacing: 2, textTransform: "uppercase", marginBottom: 8 }}>Add Custom Task</div>
+        <form onSubmit={addCustomTask} style={{ display: "grid", gap: 8 }}>
+          <input
+            value={newTask.label}
+            onChange={(e) => setNewTask((p) => ({ ...p, label: e.target.value }))}
+            placeholder="Task title"
+            style={{ background: "rgba(255,255,255,0.03)", color: "#E8E0D4", border: "1px solid rgba(58,143,156,0.3)", borderRadius: 8, padding: "8px 10px", fontFamily: mono, fontSize: 11 }}
+          />
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              value={newTask.time}
+              onChange={(e) => setNewTask((p) => ({ ...p, time: e.target.value }))}
+              placeholder="Time"
+              style={{ flex: 1, background: "rgba(255,255,255,0.03)", color: "#E8E0D4", border: "1px solid rgba(58,143,156,0.3)", borderRadius: 8, padding: "8px 10px", fontFamily: mono, fontSize: 11 }}
+            />
+            <select
+              value={newTask.category}
+              onChange={(e) => setNewTask((p) => ({ ...p, category: e.target.value }))}
+              style={{ background: "rgba(255,255,255,0.03)", color: "#E8E0D4", border: "1px solid rgba(58,143,156,0.3)", borderRadius: 8, padding: "8px 10px", fontFamily: mono, fontSize: 11 }}
+            >
+              {Object.keys(CATEGORIES).map((category) => (
+                <option key={category} value={category}>{CATEGORIES[category].label}</option>
+              ))}
+            </select>
+            <button type="submit" style={{ background: "#3A8F9C", color: "#122f34", border: "none", borderRadius: 8, padding: "8px 10px", fontFamily: mono, fontSize: 10, fontWeight: 700, cursor: "pointer" }}>
+              Add
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {!!top3Tasks.length && (
+        <div style={{ background: "rgba(212,160,55,0.1)", borderRadius: 10, padding: 12, marginBottom: 12, border: "1px solid rgba(212,160,55,0.22)" }}>
+          <div style={{ fontFamily: mono, fontSize: 9, color: "#D4A037", letterSpacing: 2, textTransform: "uppercase", marginBottom: 8 }}>Top 3 Priorities</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {top3Tasks.map((task, idx) => (
+              <div key={task.id} style={{ fontSize: 12, color: "#E8D5B7" }}>
+                <span style={{ color: "#D4A037", fontFamily: mono, fontSize: 10 }}>{idx + 1}.</span> {task.label}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {undo && (
+        <div style={{ background: "rgba(196,69,54,0.12)", borderRadius: 10, padding: 10, marginBottom: 12, border: "1px solid rgba(196,69,54,0.25)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span style={{ fontSize: 11, color: "#E8B0A5" }}>Removed "{undo.task.label}"</span>
+          <button onClick={restoreDeletedTask} style={{ background: "rgba(196,69,54,0.25)", color: "#FFD6CE", border: "1px solid rgba(196,69,54,0.5)", borderRadius: 6, padding: "5px 10px", fontFamily: mono, fontSize: 10, cursor: "pointer" }}>
+            Undo
+          </button>
+        </div>
+      )}
+
       <div style={{ textAlign: "center", marginBottom: 14, fontFamily: mono, fontSize: 10, color: "#7A7060" }}>{dH.toFixed(1)} WORK HRS · <span style={{ color: "#5B8A4F" }}>~7.5 HRS SLEEP</span></div>
 
       {/* Weekly totals */}
@@ -440,14 +895,14 @@ export default function App() {
         {sched.map((b, i) => {
           const cat = CATEGORIES[b.category] || CATEGORIES.home;
           const ex = expanded === i;
-          const ck = checked[i];
+          const ck = checked[b.id];
           const cm = b.category === "combat";
           const dt = b.category === "dutchie";
           const rc = b.category === "recovery";
           return (
-            <div key={i} style={{ background: ex ? (cm?"rgba(196,69,54,0.12)":dt?"rgba(58,143,156,0.1)":rc?"rgba(74,154,138,0.12)":"rgba(139,115,85,0.1)") : "rgba(255,255,255,0.02)", borderRadius: 10, border: `1px solid ${ex?cat.accent+"55":"rgba(255,255,255,0.04)"}`, overflow: "hidden", transition: "all 0.2s", opacity: ck ? 0.5 : 1 }}>
+            <div key={b.id} style={{ background: ex ? (cm?"rgba(196,69,54,0.12)":dt?"rgba(58,143,156,0.1)":rc?"rgba(74,154,138,0.12)":"rgba(139,115,85,0.1)") : "rgba(255,255,255,0.02)", borderRadius: 10, border: `1px solid ${ex?cat.accent+"55":"rgba(255,255,255,0.04)"}`, overflow: "hidden", transition: "all 0.2s", opacity: ck ? 0.5 : 1 }}>
               <div onClick={() => setExpanded(ex?null:i)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", cursor: "pointer" }}>
-                <div onClick={e => { e.stopPropagation(); setChecked(p => ({...p,[i]:!p[i]})); }} style={{ width: 17, height: 17, borderRadius: 4, border: `2px solid ${ck?cat.accent:"rgba(139,115,85,0.3)"}`, background: ck?cat.accent:"transparent", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>{ck && <span style={{ color: "#1a1814", fontSize: 10, fontWeight: 700 }}>✓</span>}</div>
+                <div onClick={e => { e.stopPropagation(); toggleChecked(b.id); }} style={{ width: 17, height: 17, borderRadius: 4, border: `2px solid ${ck?cat.accent:"rgba(139,115,85,0.3)"}`, background: ck?cat.accent:"transparent", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}>{ck && <span style={{ color: "#1a1814", fontSize: 10, fontWeight: 700 }}>✓</span>}</div>
                 <div style={{ width: 3, height: 28, borderRadius: 2, background: cat.accent, flexShrink: 0 }} />
                 <div style={{ fontFamily: mono, fontSize: 10, color: "#7A7060", width: 60, flexShrink: 0, lineHeight: 1.3 }}>{b.time}</div>
                 <span style={{ fontSize: 15, flexShrink: 0 }}>{b.icon}</span>
@@ -455,6 +910,10 @@ export default function App() {
                   <div style={{ fontSize: 12, fontWeight: 600, color: ck?"#7A7060":cm?"#E8B0A5":dt?"#9AD4DE":rc?"#A8C4BF":"#E8D5B7", textDecoration: ck?"line-through":"none", lineHeight: 1.3 }}>{b.label}</div>
                   {b.work && <span style={{ fontFamily: mono, fontSize: 8, color: cat.accent, letterSpacing: 1, textTransform: "uppercase" }}>work</span>}
                 </div>
+                <button onClick={(e) => { e.stopPropagation(); toggleTop3(b.id); }} style={{ background: pinnedTop3.includes(b.id) ? "rgba(212,160,55,0.25)" : "rgba(212,160,55,0.08)", color: "#D4A037", border: "1px solid rgba(212,160,55,0.3)", borderRadius: 6, padding: "2px 6px", fontSize: 10, cursor: "pointer" }}>★</button>
+                {b.isCustom && (
+                  <button onClick={(e) => { e.stopPropagation(); removeCustomTask(b); }} style={{ background: "rgba(196,69,54,0.12)", color: "#E8B0A5", border: "1px solid rgba(196,69,54,0.3)", borderRadius: 6, padding: "2px 6px", fontSize: 10, cursor: "pointer" }}>✕</button>
+                )}
                 <span style={{ color: "#7A7060", fontSize: 9, transform: ex?"rotate(180deg)":"rotate(0deg)", transition: "transform 0.2s" }}>▼</span>
               </div>
               {ex && (

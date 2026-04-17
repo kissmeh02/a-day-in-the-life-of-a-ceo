@@ -49,7 +49,51 @@ Notion embeds web URLs, so host this app and paste the hosted link in Notion `/e
 - Deploy the `dist` output.
 - Paste your GitHub Pages URL in Notion `/embed`.
 
+## Cross-device sync (Supabase)
+
+This app now supports cloud sync + login via magic link email.
+
+### 1) Create Supabase project
+- Create a project in [Supabase](https://supabase.com/).
+- In project settings, copy:
+  - `Project URL`
+  - `anon public key`
+
+### 2) Configure environment
+
+Copy `.env.example` to `.env` and set:
+
+```bash
+VITE_SUPABASE_URL=https://your-project-ref.supabase.co
+VITE_SUPABASE_ANON_KEY=your-anon-public-key
+```
+
+### 3) Create database table and RLS policies
+
+Run the SQL in `supabase/setup.sql` inside Supabase SQL Editor.
+
+### 4) Enable realtime on table
+- Go to `Database` -> `Replication`
+- Enable realtime for `public.planner_states`
+
+### 5) Use app
+- Run app and use `Cloud Sync` section to send a magic link.
+- Sign in on each device using the same email.
+- State syncs across devices and embedded Notion views.
+
+## GitHub Pages deploy (Notion-ready URL)
+
+This repo includes `.github/workflows/deploy-pages.yml`.
+
+1. In GitHub repo settings, enable **Pages** with source: **GitHub Actions**.
+2. Add repository secrets:
+   - `VITE_SUPABASE_URL`
+   - `VITE_SUPABASE_ANON_KEY`
+3. Push to `main`; workflow deploys automatically.
+4. Embed URL in Notion:
+   - `https://kissmeh02.github.io/a-day-in-the-life-of-a-ceo/`
+
 ## Notes
 
-- Data is stored in `localStorage` per browser.
-- If you want cross-device sync, add a backend (Supabase/Firebase/Notion API) next.
+- Local persistence still works as fallback.
+- Cloud sync requires configured Supabase env variables.
