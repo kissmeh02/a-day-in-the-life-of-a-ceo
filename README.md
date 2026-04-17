@@ -1,99 +1,166 @@
 # CEO Interactive To-Do
 
-Interactive weekly to-do list with:
-- Day-by-day task templates
-- Add/remove custom tasks during the day
-- Check-off progress tracking
-- Local persistence in browser storage
+A premium weekly CEO planner with:
+- full daily templates (training + recovery weeks)
+- add/remove custom tasks during the day
+- progress tracking, water tracking, top-3 priorities
+- local backup export/import
+- optional cloud sync across devices via Supabase
 
-## Local development
+---
+
+## Live URL
+
+GitHub Pages URL:
+- [https://kissmeh02.github.io/a-day-in-the-life-of-a-ceo/](https://kissmeh02.github.io/a-day-in-the-life-of-a-ceo/)
+
+Use this URL directly on phone or embed in Notion.
+
+---
+
+## Local Development
+
+### Requirements
+- Node.js 20+
+- npm
+
+### Run locally
 
 ```bash
 npm install
 npm run dev
 ```
 
-## Production build
+### Build locally
 
 ```bash
+npm run lint
 npm run build
 npm run preview
 ```
 
-## Push to GitHub
+---
 
-1. Create a new repository on GitHub.
-2. Initialize and push:
+## Environment Setup
 
-```bash
-git init
-git add .
-git commit -m "Create interactive CEO to-do app"
-git branch -M main
-git remote add origin <your-repo-url>
-git push -u origin main
-```
-
-## Host for Notion (recommended)
-
-Notion embeds web URLs, so host this app and paste the hosted link in Notion `/embed`.
-
-### Option A: Vercel (fastest)
-- Import the GitHub repo in Vercel.
-- Build command: `npm run build`
-- Output directory: `dist`
-- Deploy and copy the live URL into Notion.
-
-### Option B: GitHub Pages
-- Add a Pages deploy workflow or use a static hosting action.
-- Deploy the `dist` output.
-- Paste your GitHub Pages URL in Notion `/embed`.
-
-## Cross-device sync (Supabase)
-
-This app now supports cloud sync + login via magic link email.
-
-### 1) Create Supabase project
-- Create a project in [Supabase](https://supabase.com/).
-- In project settings, copy:
-  - `Project URL`
-  - `anon public key`
-
-### 2) Configure environment
-
-Copy `.env.example` to `.env` and set:
+Copy `.env.example` to `.env`:
 
 ```bash
 VITE_SUPABASE_URL=https://your-project-ref.supabase.co
 VITE_SUPABASE_ANON_KEY=your-anon-public-key
 ```
 
-### 3) Create database table and RLS policies
+Notes:
+- `.env` is intentionally git-ignored.
+- `.env.example` stays in git as a template.
+- App still works without Supabase (local-only mode).
 
-Run the SQL in `supabase/setup.sql` inside Supabase SQL Editor.
+---
 
-### 4) Enable realtime on table
-- Go to `Database` -> `Replication`
-- Enable realtime for `public.planner_states`
+## Supabase Sync Setup (Cross-Device)
 
-### 5) Use app
-- Run app and use `Cloud Sync` section to send a magic link.
-- Sign in on each device using the same email.
-- State syncs across devices and embedded Notion views.
+Use this to sync state across phone, desktop, and Notion embed.
 
-## GitHub Pages deploy (Notion-ready URL)
+### 1) Create Supabase project
+- Create a project at [supabase.com](https://supabase.com/).
+- Copy `Project URL` and `anon public key`.
 
-This repo includes `.github/workflows/deploy-pages.yml`.
+### 2) Create table + policies
+- Open Supabase SQL Editor.
+- Run `supabase/setup.sql`.
 
-1. In GitHub repo settings, enable **Pages** with source: **GitHub Actions**.
-2. Add repository secrets:
+This creates:
+- `public.planner_states`
+- RLS policies so users only access their own row
+- realtime publication for this table
+
+### 3) Enable app auth flow
+- In app Cloud Sync section, enter email and request magic link.
+- Open link on each device and sign in with the same email.
+
+### 4) Confirm sync works
+- Check a task on device A.
+- Open app on device B (same email).
+- State should sync automatically.
+
+---
+
+## GitHub Pages Deployment
+
+This repo has a ready workflow:
+- `.github/workflows/deploy-pages.yml`
+
+### One-time GitHub setup
+1. Repo Settings -> Pages -> Source: **GitHub Actions**
+2. Repo Settings -> Secrets and variables -> Actions -> add:
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
-3. Push to `main`; workflow deploys automatically.
-4. Embed URL in Notion:
+3. Push to `main` (or run workflow manually)
+
+Workflow will:
+- install deps
+- build with Pages base path
+- deploy to GitHub Pages
+
+---
+
+## Notion Embed Setup
+
+In Notion:
+1. Type `/embed`
+2. Paste:
    - `https://kissmeh02.github.io/a-day-in-the-life-of-a-ceo/`
+3. Resize block as needed
 
-## Notes
+Tips:
+- Works even if your computer is off (hosted on GitHub Pages).
+- For synced state, sign in inside the embedded app with same email.
 
-- Local persistence still works as fallback.
-- Cloud sync requires configured Supabase env variables.
+---
+
+## Backup and Restore
+
+In Cloud Sync card:
+- `Export Backup` downloads JSON snapshot
+- `Import Backup` restores from JSON
+
+Use backup before major changes or if you switch accounts/devices.
+
+---
+
+## Troubleshooting
+
+### App shows Local only
+- Missing Supabase env vars in deployed environment.
+- Add the two secrets in GitHub and redeploy.
+
+### Sync error in app
+- Check Supabase URL/key values.
+- Ensure `supabase/setup.sql` has been run.
+- Confirm RLS policies exist.
+
+### Notion embed loads but no sync
+- Sign in from inside the embed.
+- Confirm same email account across devices.
+
+### Deployment fails
+- Verify GitHub Action secrets are present.
+- Check latest workflow run logs in Actions tab.
+
+---
+
+## Security Notes
+
+- Never commit `.env`.
+- `anon` key is safe for frontend usage, but still keep it in environment variables.
+- RLS policies protect user data by `auth.uid() = user_id`.
+
+---
+
+## Project Structure
+
+- `src/App.jsx` - main planner UI + sync logic
+- `src/lib/supabase.js` - Supabase client setup
+- `supabase/setup.sql` - DB and RLS setup
+- `.github/workflows/deploy-pages.yml` - auto deploy workflow
+- `.env.example` - env template

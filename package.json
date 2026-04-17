@@ -1,5 +1,6 @@
 {
   "name": "a-day-in-the-life-of-a-ceo",
+  "description": "Interactive CEO weekly planner with cross-device sync and Notion embedding support.",
   "private": true,
   "version": "0.0.0",
   "type": "module",
